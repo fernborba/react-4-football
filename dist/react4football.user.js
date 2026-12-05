@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         React 4 Football
 // @namespace    http://tampermonkey.net/
-// @version      12.5.40
+// @version      12.5.41
 // @description  React UI for EA WebApp
 // @author       Fernando
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app/*
@@ -14,7 +14,7 @@
 // @updateURL    https://raw.githubusercontent.com/fernborba/react-4-football/main/dist/react4football.meta.js
 // @require      https://unpkg.com/react@18/umd/react.production.min.js
 // @require      https://unpkg.com/react-dom@18/umd/react-dom.production.min.js
-// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.40
+// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.41
 // ==/UserScript==
 
 (function () {
@@ -54,7 +54,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  const EXPECTED_BUNDLE_VERSION = "v12.5.40";
+  const EXPECTED_BUNDLE_VERSION = "v12.5.41";
   const startupState = {
     failed: false,
     reason: null,
@@ -984,6 +984,32 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
       value > 1000 ? 100 :
       50;
     return Math.max(150, Math.floor((value - 1) / step) * step);
+  }
+
+  // Losing the cheapest card and paying a few listable steps more is still a buy
+  // (250 → 400). A thin-market jump is not (400 → 1,200). The 2× cap stops a
+  // step-size bug from chasing a spike. A skipped jump is remembered for a few
+  // minutes so the next click during that rush does not pay the spiked price.
+  const CONCEPT_BUY_MAX_STEPS = 4;
+  const CONCEPT_BUY_RUSH_MS = 3 * 60 * 1000;
+
+  function conceptBuyCeiling(anchorPrice) {
+    const anchor = Number(anchorPrice);
+    if (!Number.isFinite(anchor) || anchor <= 0) return 0;
+    let price = anchor;
+    for (let step = 0; step < CONCEPT_BUY_MAX_STEPS; step += 1) {
+      const next = nextListablePriceStep(price);
+      if (!Number.isFinite(next) || next <= price) break;
+      price = next;
+    }
+    return Math.min(price, anchor * 2);
+  }
+
+  function classifyConceptRelist(anchorPrice, nextPrice) {
+    const next = Number(nextPrice);
+    const ceiling = conceptBuyCeiling(anchorPrice);
+    if (!Number.isFinite(next) || next <= 0 || ceiling <= 0) return "skip";
+    return next <= ceiling ? "buy" : "skip";
   }
 
   function injectQuickBuyRow(panel, item) {
@@ -1960,12 +1986,207 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     return items;
   }
 
-  function addConceptPlayersToQueue(panelView) {
+  function conceptMarketDefinitionId(item) {
+    const resourceId = Number(item?.resourceId);
+    if (Number.isFinite(resourceId) && resourceId > 0) return resourceId;
+    const assetId = Number(item?.assetId ?? item?.definitionId);
+    if (Number.isFinite(assetId) && assetId > 0) return assetId;
+    return null;
+  }
+
+  function conceptPlayerLabel(item) {
+    const staticData = item && typeof item.getStaticData === "function" ? item.getStaticData() : null;
+    const meta = item?._metaData || staticData || {};
+    const name = meta.commonName || item?.commonName || meta.lastName || item?.lastName || item?.name;
+    const rating = Number(item?.rating);
+    const ratingPrefix = Number.isFinite(rating) && rating > 0 ? `${rating} ` : "";
+    if (name) return `${ratingPrefix}${name}`.trim();
+    const id = conceptMarketDefinitionId(item);
+    return `${ratingPrefix}Player ${id || ""}`.trim();
+  }
+
+  function conceptBuyFailure(error) {
+    const message = String(error?.message || error);
+    const status = Number(message.match(/API error:\s*(\d+)/)?.[1]);
+    if (status === 429 || status === 473 || status === 512) {
+      return { status: "stop", reason: "market-lock", message };
+    }
+    return { status: "lost", message };
+  }
+
+  function rememberedConceptRush(definitionId, deps, now) {
+    if (!deps.memory || !definitionId) return null;
+    const memory = deps.memory.get(definitionId);
+    if (!memory) return null;
+    const ttl = deps.memoryMs ?? CONCEPT_BUY_RUSH_MS;
+    if (now - memory.at >= ttl) {
+      deps.memory.delete(definitionId);
+      return null;
+    }
+    return memory;
+  }
+
+  function rememberConceptRush(definitionId, deps, anchor, ceiling, now) {
+    if (!deps.memory || !definitionId) return;
+    if (rememberedConceptRush(definitionId, deps, now)) return;
+    deps.memory.set(definitionId, { anchor, ceiling, at: now });
+  }
+
+  async function loadConceptBuyPage(item, deps) {
+    try {
+      return { ok: true, page: await deps.search(item) };
+    } catch (error) {
+      return { ok: false, failure: conceptBuyFailure(error) };
+    }
+  }
+
+  /**
+   * Buy the cheapest listing at the price we just saw. If that bid loses, buy the
+   * next card only when it is still within a few market steps of that price.
+   */
+  async function buyOneConceptPlayer(item, deps) {
+    const label = conceptPlayerLabel(item);
+    const definitionId = conceptMarketDefinitionId(item);
+    const now = deps.now ? deps.now() : Date.now();
+    if (!definitionId) {
+      return { status: "skipped", label, reason: "no-id" };
+    }
+
+    const loaded = await loadConceptBuyPage(item, deps);
+    if (!loaded.ok) {
+      if (loaded.failure.status === "stop") {
+        return { status: "stopped", label, reason: "market-lock", message: loaded.failure.message };
+      }
+      return { status: "missed", label, reason: "search-failed", message: loaded.failure.message };
+    }
+
+    const anchorListing = loaded.page?.withBin?.[0];
+    if (!anchorListing || !(anchorListing.buyNowPrice > 0)) {
+      return { status: "skipped", label, reason: "no-listing" };
+    }
+
+    const observedAnchor = anchorListing.buyNowPrice;
+    const memory = rememberedConceptRush(definitionId, deps, now);
+    if (memory && observedAnchor > memory.ceiling) {
+      return {
+        status: "skipped",
+        label,
+        reason: "price-jump",
+        anchor: memory.anchor,
+        ceiling: memory.ceiling,
+        nextPrice: observedAnchor,
+        remembered: true,
+      };
+    }
+
+    let anchor = observedAnchor;
+    let ceiling = conceptBuyCeiling(observedAnchor);
+    if (memory && memory.ceiling < ceiling) {
+      anchor = memory.anchor;
+      ceiling = memory.ceiling;
+    }
+    deps.onUpdate?.({ phase: "checking", label, anchor, ceiling, price: observedAnchor });
+
+    let page = loaded.page;
+    const tried = new Set();
+    let bids = 0;
+    while (bids < 3) {
+      if (deps.shouldStop?.()) {
+        return { status: "stopped", label, reason: "stopped", anchor, ceiling };
+      }
+
+      let listing = (page?.withBin || []).find(
+        (auction) => auction.buyNowPrice > 0 && !tried.has(auction.tradeId)
+      );
+      if (!listing) {
+        if (deps.pause) await deps.pause();
+        const again = await loadConceptBuyPage(item, deps);
+        if (!again.ok) {
+          if (again.failure.status === "stop") {
+            return { status: "stopped", label, reason: "market-lock", message: again.failure.message, anchor, ceiling };
+          }
+          return { status: "missed", label, reason: "search-failed", message: again.failure.message, anchor, ceiling };
+        }
+        page = again.page;
+        listing = (page?.withBin || []).find(
+          (auction) => auction.buyNowPrice > 0 && !tried.has(auction.tradeId)
+        );
+        if (!listing) {
+          return { status: "skipped", label, reason: "no-listing", anchor, ceiling };
+        }
+      }
+
+      if (listing.buyNowPrice > ceiling) {
+        rememberConceptRush(definitionId, deps, anchor, ceiling, now);
+        return {
+          status: "skipped",
+          label,
+          reason: "price-jump",
+          anchor,
+          ceiling,
+          nextPrice: listing.buyNowPrice,
+        };
+      }
+
+      if (typeof page?.credits === "number" && page.credits < listing.buyNowPrice) {
+        return {
+          status: "stopped",
+          label,
+          reason: "coins",
+          anchor,
+          ceiling,
+          price: listing.buyNowPrice,
+          credits: page.credits,
+        };
+      }
+
+      bids += 1;
+      tried.add(listing.tradeId);
+      deps.onUpdate?.({ phase: "buying", label, anchor, ceiling, price: listing.buyNowPrice });
+      const bid = await deps.buy(listing);
+      if (bid?.status === "won") {
+        deps.memory?.delete(definitionId);
+        return { status: "bought", label, anchor, ceiling, price: listing.buyNowPrice };
+      }
+      if (bid?.status === "stop") {
+        return {
+          status: "stopped",
+          label,
+          reason: bid.reason || "market-lock",
+          message: bid.message,
+          anchor,
+          ceiling,
+        };
+      }
+
+      deps.onUpdate?.({ phase: "missed", label, anchor, ceiling, price: listing.buyNowPrice });
+      if (deps.pause) await deps.pause();
+    }
+
+    return { status: "missed", label, anchor, ceiling };
+  }
+
+  function uniqueConceptItems(panelView) {
     const live = collectLiveConceptItems(panelView);
     const items = live.length ? live : collectCachedConceptItems(panelView);
+    const source = live.length ? "squad" : items.length ? "cached-squad" : "none";
+    const seen = new Set();
+    const unique = [];
+    for (const item of items) {
+      const input = buildSearchV2QueueInputFromItem(item);
+      const key = Number(input.resourceId || input.assetId);
+      if (!Number.isFinite(key) || key <= 0 || seen.has(key)) continue;
+      seen.add(key);
+      unique.push(item);
+    }
+    return { items: unique, source };
+  }
+
+  function addConceptPlayersToQueue(panelView) {
+    const { items, source } = uniqueConceptItems(panelView);
     console.log("[R4F] Queue Concepts", {
       count: items.length,
-      source: live.length ? "squad" : items.length ? "cached-squad" : "none",
+      source,
     });
 
     if (!items.length) {
@@ -1973,13 +2194,8 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
       return;
     }
 
-    const seen = new Set();
     let added = 0;
     for (const item of items) {
-      const input = buildSearchV2QueueInputFromItem(item);
-      const key = Number(input.resourceId || input.assetId);
-      if (!Number.isFinite(key) || key <= 0 || seen.has(key)) continue;
-      seen.add(key);
       if (enqueuePlayerDetailsToSearchV2(item, { silent: true })) added += 1;
     }
 
@@ -2009,10 +2225,218 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     return btn;
   }
 
+  function formatConceptCoins(value) {
+    const amount = Number(value);
+    if (!Number.isFinite(amount)) return "?";
+    return amount.toLocaleString("en-US");
+  }
+
+  async function searchConceptMarket(item) {
+    const definitionId = conceptMarketDefinitionId(item);
+    if (!definitionId) return { withBin: [], credits: null };
+
+    const params = new URLSearchParams({
+      num: "21",
+      start: "0",
+      type: "player",
+      maskedDefId: String(definitionId),
+    });
+    const nation = Number(item?.nation);
+    const leagueId = Number(item?.leagueId);
+    const teamId = Number(item?.teamid ?? item?.teamId);
+    if (Number.isFinite(nation) && nation > 0) params.set("nat", String(nation));
+    if (Number.isFinite(leagueId) && leagueId > 0) params.set("leag", String(leagueId));
+    if (Number.isFinite(teamId) && teamId > 0) params.set("team", String(teamId));
+
+    const endpoint = `/transfermarket?${params.toString()}`;
+    let response = await storeApiGet(endpoint);
+    let auctions = response.auctionInfo || [];
+    if (auctions.length === 0) {
+      await sleep(400);
+      response = await storeApiGet(endpoint);
+      auctions = response.auctionInfo || [];
+    }
+
+    const withBin = auctions
+      .filter((auction) => auction.buyNowPrice > 0 && (!auction.tradeState || auction.tradeState === "active"))
+      .sort((a, b) => a.buyNowPrice - b.buyNowPrice);
+    const credits = Number(response.credits);
+    return {
+      withBin,
+      credits: Number.isFinite(credits) ? credits : null,
+    };
+  }
+
+  async function buyListingNow(listing) {
+    try {
+      const response = await storeApiPut(`/trade/${listing.tradeId}/bid`, { bid: listing.buyNowPrice });
+      const won = Array.isArray(response?.auctionInfo) && response.auctionInfo.length > 0;
+      return won ? { status: "won" } : { status: "lost" };
+    } catch (error) {
+      return conceptBuyFailure(error);
+    }
+  }
+
+  const conceptBuyMemory = new Map();
+
+  function writeConceptBuyLine(statusEl, line, kind) {
+    console.log("[R4F] Buy Concepts", line);
+    const row = document.createElement("div");
+    row.textContent = line;
+    if (kind) row.className = `is-${kind}`;
+    statusEl.appendChild(row);
+    statusEl.hidden = false;
+    statusEl.scrollTop = statusEl.scrollHeight;
+  }
+
+  function createBuyConceptsControls(panelView) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.setAttribute("data-r4f-buy-concepts", "1");
+    btn.className = "r4f-sbc-buy-concepts-btn";
+    btn.textContent = "Buy Concepts";
+    btn.title = "Buy each concept at the current market price. A few steps up is ok. A big jump is skipped.";
+
+    const status = document.createElement("div");
+    status.setAttribute("data-r4f-buy-concepts-status", "1");
+    status.className = "r4f-sbc-buy-concepts-status";
+    status.hidden = true;
+
+    let run = null;
+    btn.addEventListener("click", async function () {
+      if (run) {
+        run.stopped = true;
+        btn.textContent = "Stopping…";
+        return;
+      }
+
+      run = { stopped: false };
+      btn.textContent = "Stop Buy";
+      status.replaceChildren();
+      writeConceptBuyLine(
+        status,
+        "Buying at the price we see. A few steps up is ok. A big jump is skipped."
+      );
+
+      const counts = { bought: 0, skipped: 0, missed: 0 };
+      let stopLine = "";
+      try {
+        const { items, source } = uniqueConceptItems(panelView);
+        console.log("[R4F] Buy Concepts", { count: items.length, source });
+        if (!items.length) {
+          stopLine = "No concept players in this squad.";
+          writeConceptBuyLine(status, stopLine, "stop");
+          return;
+        }
+
+        for (let index = 0; index < items.length; index += 1) {
+          if (run.stopped) {
+            stopLine = "Stopped.";
+            writeConceptBuyLine(status, stopLine, "stop");
+            break;
+          }
+
+          const position = `${index + 1}/${items.length}`;
+          const result = await buyOneConceptPlayer(items[index], {
+            search: searchConceptMarket,
+            buy: buyListingNow,
+            pause: () => sleep(450),
+            shouldStop: () => run.stopped,
+            memory: conceptBuyMemory,
+            onUpdate: (event) => {
+              if (event.phase === "checking") {
+                btn.textContent = `Stop ${position}`;
+                writeConceptBuyLine(
+                  status,
+                  `${position} ${event.label} — market ${formatConceptCoins(event.price)}, will pay up to ${formatConceptCoins(event.ceiling)}`
+                );
+              } else if (event.phase === "buying") {
+                writeConceptBuyLine(
+                  status,
+                  `${position} ${event.label} — buying ${formatConceptCoins(event.price)}`
+                );
+              } else if (event.phase === "missed") {
+                writeConceptBuyLine(
+                  status,
+                  `${position} ${event.label} — missed ${formatConceptCoins(event.price)}, checking the next card`
+                );
+              }
+            },
+          });
+
+          if (result.status === "bought") {
+            counts.bought += 1;
+            writeConceptBuyLine(
+              status,
+              `${result.label} — bought for ${formatConceptCoins(result.price)}`,
+              "bought"
+            );
+          } else if (result.status === "skipped" && result.reason === "price-jump") {
+            counts.skipped += 1;
+            const waiting = result.remembered
+              ? `${result.label} — still ${formatConceptCoins(result.nextPrice)}, above ${formatConceptCoins(result.ceiling)} from the ${formatConceptCoins(result.anchor)} we saw. Waiting out the rush.`
+              : `${result.label} — skipped, next card is ${formatConceptCoins(result.nextPrice)} after ${formatConceptCoins(result.anchor)}. Waiting out the rush.`;
+            writeConceptBuyLine(status, waiting, "skip");
+          } else if (result.status === "skipped") {
+            counts.skipped += 1;
+            const reason = result.reason === "no-listing" ? "no listing" : "could not identify the card";
+            writeConceptBuyLine(status, `${result.label} — skipped, ${reason}`, "skip");
+          } else if (result.status === "missed") {
+            counts.missed += 1;
+            writeConceptBuyLine(status, `${result.label} — missed the card`, "skip");
+          } else if (result.status === "stopped") {
+            if (result.reason === "coins") {
+              stopLine = `Stopped — ${result.label} costs ${formatConceptCoins(result.price)} and the club has ${formatConceptCoins(result.credits)}.`;
+            } else if (result.reason === "market-lock") {
+              stopLine = "Stopped — the market is limiting bids. Wait, then try again.";
+            } else if (result.reason === "stopped") {
+              stopLine = "Stopped.";
+            } else {
+              stopLine = `Stopped — ${result.label}.`;
+            }
+            if (stopLine) writeConceptBuyLine(status, stopLine, "stop");
+            break;
+          }
+
+          if (index < items.length - 1 && !run.stopped) await sleep(500);
+        }
+      } catch (err) {
+        console.warn("[R4F] Buy Concepts failed:", err);
+        stopLine = "Buy Concepts failed.";
+        writeConceptBuyLine(status, stopLine, "stop");
+      } finally {
+        const summary = `Bought ${counts.bought}, skipped ${counts.skipped}, missed ${counts.missed}.`;
+        if (!stopLine || counts.bought || counts.skipped || counts.missed) {
+          writeConceptBuyLine(status, summary, counts.bought ? "bought" : "stop");
+        }
+        showNotification(
+          stopLine || summary,
+          counts.bought && !stopLine ? UINotificationType.POSITIVE : getNegativeNotificationType()
+        );
+        run = null;
+        btn.textContent = "Buy Concepts";
+      }
+    });
+
+    return { btn, status };
+  }
+
+  function appendConceptSquadActions(container, panelView) {
+    if (!container.querySelector("[data-r4f-queue-concepts]")) {
+      container.appendChild(createQueueConceptsButton(panelView));
+    }
+    if (!container.querySelector("[data-r4f-buy-concepts]")) {
+      const controls = createBuyConceptsControls(panelView);
+      container.appendChild(controls.btn);
+      container.appendChild(controls.status);
+    }
+  }
+
   /**
    * Quick Builder button: inject into the SBC squad side panel and wire click to
    * window.React4Football.runQuickSolve with the current challenge/set IDs.
-   * Add Concepts to Queue sits under it and enqueues every concept player in the squad.
+   * Add Concepts to Queue still enqueues every concept player.
+   * Buy Concepts purchases those players at the current market price.
    */
   function initSbcQuickBuilderButton() {
     const PanelView = getUTSBCSquadDetailPanelViewCtor();
@@ -2038,12 +2462,13 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
           return result;
         }
         const needsQuickBuilder = !container.querySelector("[data-r4f-quick-builder]");
-        const needsQueueConcepts = !container.querySelector("[data-r4f-queue-concepts]");
-        if (!needsQuickBuilder && !needsQueueConcepts) {
+        const needsConceptActions = !container.querySelector("[data-r4f-queue-concepts]")
+          || !container.querySelector("[data-r4f-buy-concepts]");
+        if (!needsQuickBuilder && !needsConceptActions) {
           return result;
         }
         if (!needsQuickBuilder) {
-          container.appendChild(createQueueConceptsButton(this));
+          appendConceptSquadActions(container, this);
           return result;
         }
         const btn = document.createElement("button");
@@ -2118,9 +2543,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
         });
 
         container.appendChild(btn);
-        if (needsQueueConcepts) {
-          container.appendChild(createQueueConceptsButton(this));
-        }
+        appendConceptSquadActions(container, this);
       } catch (error) {
         console.warn("[R4F] Quick Builder button inject failed:", error);
       }
@@ -2625,7 +3048,8 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
 
   const sbcQuickBuilderStyles = `
 .SBCSquadPanel .sbc-button-container .r4f-sbc-quick-builder-btn,
-.SBCSquadPanel .sbc-button-container .r4f-sbc-queue-concepts-btn {
+.SBCSquadPanel .sbc-button-container .r4f-sbc-queue-concepts-btn,
+.SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-btn {
   display: block;
   margin: 8px auto;
   width: calc(100% - 16px);
@@ -2643,6 +3067,27 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
 .SBCSquadPanel .sbc-button-container .r4f-sbc-queue-concepts-btn {
   background-color: #3d4f73;
 }
+.SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-btn {
+  background-color: #1f6b45;
+  cursor: pointer;
+}
+.SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-status {
+  box-sizing: border-box;
+  width: calc(100% - 16px);
+  max-height: 180px;
+  margin: 0 auto 8px;
+  padding: 8px;
+  overflow: auto;
+  background: #12141c;
+  color: #f4f4f6;
+  font-family: UltimateTeam, sans-serif;
+  font-size: 12px;
+  line-height: 1.35;
+  text-align: left;
+}
+.SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-status .is-bought { color: #7ddea0; }
+.SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-status .is-skip { color: #ffb020; }
+.SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-status .is-stop { color: #ff8d8d; }
 `;
   const sbcQuickBuilderStyleSheet = document.createElement("style");
   sbcQuickBuilderStyleSheet.innerText = sbcQuickBuilderStyles;
