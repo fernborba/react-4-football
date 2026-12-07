@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         React 4 Football
 // @namespace    http://tampermonkey.net/
-// @version      12.5.41
+// @version      12.5.42
 // @description  React UI for EA WebApp
 // @author       Fernando
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app/*
@@ -14,7 +14,7 @@
 // @updateURL    https://raw.githubusercontent.com/fernborba/react-4-football/main/dist/react4football.meta.js
 // @require      https://unpkg.com/react@18/umd/react.production.min.js
 // @require      https://unpkg.com/react-dom@18/umd/react-dom.production.min.js
-// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.41
+// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.42
 // ==/UserScript==
 
 (function () {
@@ -54,7 +54,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  const EXPECTED_BUNDLE_VERSION = "v12.5.41";
+  const EXPECTED_BUNDLE_VERSION = "v12.5.42";
   const startupState = {
     failed: false,
     reason: null,
@@ -1833,6 +1833,15 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     return false;
   }
 
+  function stampConceptSquadIndex(item, entry) {
+    const index = Number(entry?.index ?? entry?._index);
+    if (!item || !Number.isFinite(index)) return item;
+    try {
+      item._r4fSquadIndex = index;
+    } catch (_) {}
+    return item;
+  }
+
   function conceptItemFromEntry(entry) {
     if (!entry || typeof entry !== "object") return null;
     const candidates = [entry, entry.item, entry._item, entry.player, entry._player];
@@ -1840,12 +1849,14 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
       if (!isConceptSquadItem(item)) continue;
       const assetId = Number(item.assetId ?? item.definitionId ?? item.resourceId ?? item.id);
       if (!Number.isFinite(assetId) || assetId <= 0) continue;
-      return item;
+      return stampConceptSquadIndex(item, entry);
     }
     const data = entry.itemData;
     if (data && (data.dream === true || data.concept === true)) {
       const assetId = Number(data.assetId ?? data.resourceId);
-      if (Number.isFinite(assetId) && assetId > 0 && data.itemType !== "manager") return data;
+      if (Number.isFinite(assetId) && assetId > 0 && data.itemType !== "manager") {
+        return stampConceptSquadIndex(data, entry);
+      }
     }
     return null;
   }
@@ -1981,7 +1992,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
       if (data.itemType && data.itemType !== "player") continue;
       const assetId = Number(data.assetId ?? data.resourceId);
       if (!Number.isFinite(assetId) || assetId <= 0) continue;
-      items.push(data);
+      items.push(stampConceptSquadIndex(data, slot));
     }
     return items;
   }
@@ -2146,7 +2157,14 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
       const bid = await deps.buy(listing);
       if (bid?.status === "won") {
         deps.memory?.delete(definitionId);
-        return { status: "bought", label, anchor, ceiling, price: listing.buyNowPrice };
+        return {
+          status: "bought",
+          label,
+          anchor,
+          ceiling,
+          price: listing.buyNowPrice,
+          itemId: bid.itemId ?? null,
+        };
       }
       if (bid?.status === "stop") {
         return {
@@ -2164,6 +2182,126 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     }
 
     return { status: "missed", label, anchor, ceiling };
+  }
+
+  const SBC_SQUAD_SLOT_COUNT = 23;
+
+  function conceptSlotsFromSquad(players) {
+    const slots = [];
+    if (!Array.isArray(players)) return slots;
+    for (const slot of players) {
+      const data = slot?.itemData;
+      if (!data || (data.dream !== true && data.concept !== true)) continue;
+      if (data.itemType && data.itemType !== "player") continue;
+      const definitionId = conceptMarketDefinitionId(data);
+      const index = Number(slot.index);
+      if (!definitionId || !Number.isFinite(index)) continue;
+      slots.push({ index, definitionId });
+    }
+    return slots;
+  }
+
+  function pickPurchasedConcept(items, definitionId, usedIds) {
+    const matches = [];
+    for (const item of items || []) {
+      if (!item || (item.itemType && item.itemType !== "player")) continue;
+      if (conceptMarketDefinitionId(item) !== definitionId) continue;
+      const id = Number(item.id);
+      if (!Number.isFinite(id) || id <= 0) continue;
+      if (usedIds && usedIds.has(id)) continue;
+      matches.push(item);
+    }
+    matches.sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
+    return matches[0] || null;
+  }
+
+  function conceptSquadSubmission(players, placedByIndex) {
+    const byIndex = new Map();
+    if (Array.isArray(players)) {
+      for (const slot of players) {
+        const index = Number(slot?.index);
+        if (Number.isFinite(index)) byIndex.set(index, slot);
+      }
+    }
+    const out = [];
+    for (let index = 0; index < SBC_SQUAD_SLOT_COUNT; index += 1) {
+      const placedId = Number(placedByIndex?.get(index));
+      if (Number.isFinite(placedId) && placedId > 0) {
+        out.push({ index, itemData: { id: placedId, dream: false } });
+        continue;
+      }
+      const data = byIndex.get(index)?.itemData;
+      const rawId = Number(data?.id);
+      const dream = data?.dream === true || data?.concept === true;
+      if (!data || !Number.isFinite(rawId) || rawId <= 0) {
+        out.push({ index, itemData: { id: 0, dream: false } });
+        continue;
+      }
+      const id = dream ? conceptMarketDefinitionId(data) || rawId : rawId;
+      out.push({ index, itemData: { id, dream } });
+    }
+    return out;
+  }
+
+  function squadCacheAfterPlacement(players, placedByIndex) {
+    const submission = conceptSquadSubmission(players, placedByIndex);
+    const byIndex = new Map();
+    if (Array.isArray(players)) {
+      for (const slot of players) {
+        const index = Number(slot?.index);
+        if (Number.isFinite(index)) byIndex.set(index, slot);
+      }
+    }
+    return submission.map((slot) => {
+      const original = byIndex.get(slot.index)?.itemData || {};
+      const itemData = { ...original, id: slot.itemData.id, dream: slot.itemData.dream };
+      if (!slot.itemData.dream) itemData.concept = false;
+      return { index: slot.index, itemData };
+    });
+  }
+
+  /**
+   * After a concept bid wins, move that card from unassigned into the club
+   * and write it into the squad slot the concept was occupying.
+   */
+  async function placeBoughtConcept(definitionId, slotIndex, context, deps) {
+    const usedItemIds = context.usedItemIds;
+    let itemId = Number(context.itemId);
+    if (!Number.isFinite(itemId) || itemId <= 0 || usedItemIds.has(itemId)) {
+      itemId = 0;
+      for (let attempt = 0; attempt < 3 && !itemId; attempt += 1) {
+        if (attempt > 0 && deps.pause) await deps.pause();
+        const items = await deps.unassigned();
+        const match = pickPurchasedConcept(items, definitionId, usedItemIds);
+        if (match) itemId = Number(match.id);
+      }
+    }
+    if (!itemId) return { status: "unassigned-missing" };
+    usedItemIds.add(itemId);
+
+    let club;
+    try {
+      club = await deps.sendToClub(itemId);
+    } catch (error) {
+      return { status: "club-failed", itemId, message: String(error?.message || error) };
+    }
+    const rows = Array.isArray(club?.itemData) ? club.itemData : [];
+    const row = rows.find((entry) => Number(entry.id) === itemId) || rows[0];
+    if (row && row.success === false) return { status: "club-failed", itemId };
+
+    if (slotIndex == null || context.challengeId == null || !Array.isArray(context.players)) {
+      return { status: "club-only", itemId };
+    }
+
+    context.placedByIndex.set(slotIndex, itemId);
+    try {
+      const players = conceptSquadSubmission(context.players, context.placedByIndex);
+      await deps.saveSquad(context.challengeId, players);
+    } catch (error) {
+      context.placedByIndex.delete(slotIndex);
+      return { status: "squad-failed", itemId, message: String(error?.message || error) };
+    }
+    return { status: "placed", itemId };
   }
 
   function uniqueConceptItems(panelView) {
@@ -2270,11 +2408,41 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
   async function buyListingNow(listing) {
     try {
       const response = await storeApiPut(`/trade/${listing.tradeId}/bid`, { bid: listing.buyNowPrice });
-      const won = Array.isArray(response?.auctionInfo) && response.auctionInfo.length > 0;
-      return won ? { status: "won" } : { status: "lost" };
+      const auction = Array.isArray(response?.auctionInfo) ? response.auctionInfo[0] : null;
+      if (!auction) return { status: "lost" };
+      const itemId = Number(auction.itemData?.id ?? auction.itemId);
+      return {
+        status: "won",
+        itemId: Number.isFinite(itemId) && itemId > 0 ? itemId : null,
+      };
     } catch (error) {
       return conceptBuyFailure(error);
     }
+  }
+
+  async function conceptSquadForBuy(panelView) {
+    const panelId = readPanelChallengeId(panelView);
+    const cached = r4fSbcContext.lastSquad;
+    const cachedMatches =
+      cached &&
+      Array.isArray(cached.players) &&
+      (panelId == null || Number(cached.challengeId) === Number(panelId));
+    if (cachedMatches) {
+      return { challengeId: Number(cached.challengeId), players: cached.players };
+    }
+    const challengeId = panelId ?? r4fSbcContext.lastChallengeId;
+    if (challengeId == null) return { challengeId: null, players: null };
+    try {
+      const data = await storeApiGet(`/sbs/challenge/${challengeId}/squad`);
+      const players = data?.squad?.players;
+      if (Array.isArray(players)) {
+        r4fSbcContext.lastSquad = { challengeId: Number(challengeId), players };
+        return { challengeId: Number(challengeId), players };
+      }
+    } catch (err) {
+      console.warn("[R4F] Buy Concepts squad lookup failed:", err);
+    }
+    return { challengeId: Number(challengeId), players: null };
   }
 
   const conceptBuyMemory = new Map();
@@ -2295,7 +2463,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     btn.setAttribute("data-r4f-buy-concepts", "1");
     btn.className = "r4f-sbc-buy-concepts-btn";
     btn.textContent = "Buy Concepts";
-    btn.title = "Buy each concept at the current market price. A few steps up is ok. A big jump is skipped.";
+    btn.title = "Buy each concept, send it to the club, and put it back in this squad. A few price steps up is ok. A big jump is skipped.";
 
     const status = document.createElement("div");
     status.setAttribute("data-r4f-buy-concepts-status", "1");
@@ -2318,8 +2486,9 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
         "Buying at the price we see. A few steps up is ok. A big jump is skipped."
       );
 
-      const counts = { bought: 0, skipped: 0, missed: 0 };
+      const counts = { bought: 0, placed: 0, skipped: 0, missed: 0 };
       let stopLine = "";
+      let squadState = { challengeId: null, players: null };
       try {
         const { items, source } = uniqueConceptItems(panelView);
         console.log("[R4F] Buy Concepts", { count: items.length, source });
@@ -2328,6 +2497,23 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
           writeConceptBuyLine(status, stopLine, "stop");
           return;
         }
+
+        squadState = await conceptSquadForBuy(panelView);
+        const slotByDefinition = new Map();
+        for (const slot of conceptSlotsFromSquad(squadState.players)) {
+          if (!slotByDefinition.has(slot.definitionId)) {
+            slotByDefinition.set(slot.definitionId, slot.index);
+          }
+        }
+        for (const item of items) {
+          const definitionId = conceptMarketDefinitionId(item);
+          const liveIndex = Number(item?._r4fSquadIndex);
+          if (definitionId && !slotByDefinition.has(definitionId) && Number.isFinite(liveIndex)) {
+            slotByDefinition.set(definitionId, liveIndex);
+          }
+        }
+        const placedByIndex = new Map();
+        const usedItemIds = new Set();
 
         for (let index = 0; index < items.length; index += 1) {
           if (run.stopped) {
@@ -2366,11 +2552,79 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
 
           if (result.status === "bought") {
             counts.bought += 1;
+            const definitionId = conceptMarketDefinitionId(items[index]);
+            const slotIndex = definitionId != null && slotByDefinition.has(definitionId)
+              ? slotByDefinition.get(definitionId)
+              : null;
             writeConceptBuyLine(
               status,
-              `${result.label} — bought for ${formatConceptCoins(result.price)}`,
-              "bought"
+              `${result.label} — bought for ${formatConceptCoins(result.price)}. Sending to the club…`
             );
+            try {
+              const moved = await placeBoughtConcept(definitionId, slotIndex, {
+                itemId: result.itemId,
+                challengeId: squadState.challengeId,
+                players: squadState.players,
+                placedByIndex,
+                usedItemIds,
+              }, {
+                unassigned: async () => {
+                  const unassigned = await storeApiGet("/purchased/items");
+                  return unassigned?.itemData || [];
+                },
+                sendToClub: (itemId) => storeApiPut("/item", {
+                  itemData: [{ id: itemId, pile: "club" }],
+                }),
+                saveSquad: (challengeId, players) => storeApiPut(
+                  `/sbs/challenge/${challengeId}/squad`,
+                  { players }
+                ),
+                pause: () => sleep(400),
+              });
+              if (moved.status === "placed") {
+                counts.placed += 1;
+                r4fSbcContext.lastSquad = {
+                  challengeId: squadState.challengeId,
+                  players: squadCacheAfterPlacement(squadState.players, placedByIndex),
+                };
+                writeConceptBuyLine(
+                  status,
+                  `${result.label} — in the club and in the squad.`,
+                  "bought"
+                );
+              } else if (moved.status === "club-only") {
+                writeConceptBuyLine(
+                  status,
+                  `${result.label} — sent to the club. Its squad slot was not saved.`,
+                  "skip"
+                );
+              } else if (moved.status === "unassigned-missing") {
+                writeConceptBuyLine(
+                  status,
+                  `${result.label} — bought, but it did not show up in unassigned.`,
+                  "skip"
+                );
+              } else if (moved.status === "club-failed") {
+                writeConceptBuyLine(
+                  status,
+                  `${result.label} — bought, but sending it to the club failed.`,
+                  "stop"
+                );
+              } else {
+                writeConceptBuyLine(
+                  status,
+                  `${result.label} — sent to the club, but it was not added to the squad.`,
+                  "stop"
+                );
+              }
+            } catch (moveErr) {
+              console.warn("[R4F] Buy Concepts place failed:", moveErr);
+              writeConceptBuyLine(
+                status,
+                `${result.label} — bought, but moving it into the squad failed.`,
+                "stop"
+              );
+            }
           } else if (result.status === "skipped" && result.reason === "price-jump") {
             counts.skipped += 1;
             const waiting = result.remembered
@@ -2400,13 +2654,18 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
 
           if (index < items.length - 1 && !run.stopped) await sleep(500);
         }
+
+        if (counts.placed > 0 && squadState.challengeId != null && r4fSbcContext.lastSetId != null) {
+          writeConceptBuyLine(status, "Refreshing the squad.");
+          await navigateToSbcChallenge(r4fSbcContext.lastSetId, squadState.challengeId);
+        }
       } catch (err) {
         console.warn("[R4F] Buy Concepts failed:", err);
         stopLine = "Buy Concepts failed.";
         writeConceptBuyLine(status, stopLine, "stop");
       } finally {
-        const summary = `Bought ${counts.bought}, skipped ${counts.skipped}, missed ${counts.missed}.`;
-        if (!stopLine || counts.bought || counts.skipped || counts.missed) {
+        const summary = `Bought ${counts.bought}, placed ${counts.placed} in the squad, skipped ${counts.skipped}, missed ${counts.missed}.`;
+        if (!stopLine || counts.bought || counts.placed || counts.skipped || counts.missed) {
           writeConceptBuyLine(status, summary, counts.bought ? "bought" : "stop");
         }
         showNotification(
