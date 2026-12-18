@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         React 4 Football
 // @namespace    http://tampermonkey.net/
-// @version      12.5.68
+// @version      12.5.69
 // @description  React UI for EA WebApp
 // @author       Fernando
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app/*
@@ -14,7 +14,7 @@
 // @updateURL    https://raw.githubusercontent.com/fernborba/react-4-football/main/dist/react4football.meta.js
 // @require      https://unpkg.com/react@18/umd/react.production.min.js
 // @require      https://unpkg.com/react-dom@18/umd/react-dom.production.min.js
-// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.68
+// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.69
 // ==/UserScript==
 
 (function () {
@@ -54,7 +54,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  const EXPECTED_BUNDLE_VERSION = "v12.5.68";
+  const EXPECTED_BUNDLE_VERSION = "v12.5.69";
   const startupState = {
     failed: false,
     reason: null,
@@ -2388,6 +2388,58 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     return { status: "placed", itemId };
   }
 
+  function sortedConceptBins(auctions) {
+    return (auctions || [])
+      .filter((auction) => Number(auction?.buyNowPrice) > 0 && (!auction.tradeState || auction.tradeState === "active"))
+      .slice()
+      .sort((a, b) => a.buyNowPrice - b.buyNowPrice);
+  }
+
+  function conceptMarketQuery(definitionId, item, price) {
+    const params = new URLSearchParams({
+      num: "21",
+      start: "0",
+      type: "player",
+      maskedDefId: String(definitionId),
+    });
+    const nation = Number(item?.nation);
+    const leagueId = Number(item?.leagueId);
+    const teamId = Number(item?.teamid ?? item?.teamId);
+    if (Number.isFinite(nation) && nation > 0) params.set("nat", String(nation));
+    if (Number.isFinite(leagueId) && leagueId > 0) params.set("leag", String(leagueId));
+    if (Number.isFinite(teamId) && teamId > 0) params.set("team", String(teamId));
+    // macr stays one step above maxb so EA treats the search as new.
+    if (price && Number(price.maxb) > 0) {
+      params.set("maxb", String(price.maxb));
+      params.set("macr", String(price.macr));
+    }
+    return `/transfermarket?${params.toString()}`;
+  }
+
+  // The first transfer-market page is not the cheapest BIN. A page whose lowest
+  // card is 500 can hide 300s until maxb is one step below that price.
+  async function refineConceptListings(withBin, deps) {
+    let listings = sortedConceptBins(withBin);
+    let floor = listings[0]?.buyNowPrice;
+    for (let attempt = 0; attempt < 5 && floor; attempt += 1) {
+      const maxb = previousListablePriceStep(floor);
+      if (!Number.isFinite(maxb) || maxb <= 0 || maxb >= floor) break;
+      const macr = nextListablePriceStep(maxb);
+      if (deps.pause) await deps.pause();
+      let page;
+      try {
+        page = await deps.search({ maxb, macr });
+      } catch (_) {
+        break;
+      }
+      const cheaper = sortedConceptBins(page?.withBin).filter((auction) => auction.buyNowPrice <= maxb);
+      if (!cheaper.length || cheaper[0].buyNowPrice >= floor) break;
+      listings = cheaper;
+      floor = cheaper[0].buyNowPrice;
+    }
+    return listings;
+  }
+
   function uniqueConceptItems(panelView) {
     const live = collectLiveConceptItems(panelView);
     const items = live.length ? live : collectCachedConceptItems(panelView);
@@ -2457,36 +2509,28 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     const definitionId = conceptMarketDefinitionId(item);
     if (!definitionId) return { withBin: [], credits: null };
 
-    const params = new URLSearchParams({
-      num: "21",
-      start: "0",
-      type: "player",
-      maskedDefId: String(definitionId),
-    });
-    const nation = Number(item?.nation);
-    const leagueId = Number(item?.leagueId);
-    const teamId = Number(item?.teamid ?? item?.teamId);
-    if (Number.isFinite(nation) && nation > 0) params.set("nat", String(nation));
-    if (Number.isFinite(leagueId) && leagueId > 0) params.set("leag", String(leagueId));
-    if (Number.isFinite(teamId) && teamId > 0) params.set("team", String(teamId));
-
-    const endpoint = `/transfermarket?${params.toString()}`;
-    let response = await storeApiGet(endpoint);
-    let auctions = response.auctionInfo || [];
-    if (auctions.length === 0) {
-      await sleep(400);
-      response = await storeApiGet(endpoint);
-      auctions = response.auctionInfo || [];
-    }
-
-    const withBin = auctions
-      .filter((auction) => auction.buyNowPrice > 0 && (!auction.tradeState || auction.tradeState === "active"))
-      .sort((a, b) => a.buyNowPrice - b.buyNowPrice);
-    const credits = Number(response.credits);
-    return {
-      withBin,
-      credits: Number.isFinite(credits) ? credits : null,
+    const load = async (price) => {
+      const endpoint = conceptMarketQuery(definitionId, item, price);
+      let response = await storeApiGet(endpoint);
+      let auctions = response.auctionInfo || [];
+      if (auctions.length === 0 && !price) {
+        await sleep(400);
+        response = await storeApiGet(endpoint);
+        auctions = response.auctionInfo || [];
+      }
+      const credits = Number(response.credits);
+      return {
+        withBin: sortedConceptBins(auctions),
+        credits: Number.isFinite(credits) ? credits : null,
+      };
     };
+
+    const first = await load();
+    const withBin = await refineConceptListings(first.withBin, {
+      search: load,
+      pause: () => sleep(400),
+    });
+    return { withBin, credits: first.credits };
   }
 
   async function buyListingNow(listing) {
