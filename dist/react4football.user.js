@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         React 4 Football
 // @namespace    http://tampermonkey.net/
-// @version      12.5.67
+// @version      12.5.68
 // @description  React UI for EA WebApp
 // @author       Fernando
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app/*
@@ -14,7 +14,7 @@
 // @updateURL    https://raw.githubusercontent.com/fernborba/react-4-football/main/dist/react4football.meta.js
 // @require      https://unpkg.com/react@18/umd/react.production.min.js
 // @require      https://unpkg.com/react-dom@18/umd/react-dom.production.min.js
-// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.67
+// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.68
 // ==/UserScript==
 
 (function () {
@@ -54,7 +54,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  const EXPECTED_BUNDLE_VERSION = "v12.5.67";
+  const EXPECTED_BUNDLE_VERSION = "v12.5.68";
   const startupState = {
     failed: false,
     reason: null,
@@ -1010,6 +1010,33 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     const ceiling = conceptBuyCeiling(anchorPrice);
     if (!Number.isFinite(next) || next <= 0 || ceiling <= 0) return "skip";
     return next <= ceiling ? "buy" : "skip";
+  }
+
+  // Absolute cap for a concept buy. Empty max-price field uses the rating band.
+  // A typed max replaces the band for every card. 0 and blank stay on the bands.
+  // 64 and under includes ratings below 48. 75 and up includes ratings above 99.
+  function conceptRatingCap(rating) {
+    const value = Number(rating);
+    if (!Number.isFinite(value) || value <= 0) return null;
+    if (value <= 64) return 800;
+    if (value <= 74) return 1200;
+    return 1400;
+  }
+
+  function parseConceptBuyMaxPrice(raw) {
+    const text = String(raw ?? "").replace(/,/g, "").trim();
+    if (!text) return null;
+    const typed = Number(text);
+    if (!Number.isFinite(typed) || typed <= 0) return null;
+    return typed;
+  }
+
+  function resolveConceptBuyCap(rating, override) {
+    const typed = Number(override);
+    if (Number.isFinite(typed) && typed > 0) return { max: typed, source: "override" };
+    const band = conceptRatingCap(rating);
+    if (band == null) return { max: null, source: "missing-rating" };
+    return { max: band, source: "rating" };
   }
 
   function injectQuickBuyRow(panel, item) {
@@ -2016,6 +2043,20 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     return `${ratingPrefix}Player ${id || ""}`.trim();
   }
 
+  function conceptPlayerRating(item) {
+    const direct = Number(item?.rating);
+    if (Number.isFinite(direct) && direct > 0) return direct;
+    let staticData = null;
+    try {
+      staticData = item && typeof item.getStaticData === "function" ? item.getStaticData() : null;
+    } catch (_) {
+      staticData = null;
+    }
+    const nested = Number(item?._metaData?.rating ?? staticData?.rating);
+    if (Number.isFinite(nested) && nested > 0) return nested;
+    return null;
+  }
+
   function conceptBuyFailure(error) {
     const message = String(error?.message || error);
     const status = Number(message.match(/API error:\s*(\d+)/)?.[1]);
@@ -2054,6 +2095,8 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
   /**
    * Buy the cheapest listing at the price we just saw. If that bid loses, buy the
    * next card only when it is still within a few market steps of that price.
+   * The rating cap, or the typed max price, is checked before the first bid.
+   * A card already sitting above that cap is skipped and the run continues.
    */
   async function buyOneConceptPlayer(item, deps) {
     const label = conceptPlayerLabel(item);
@@ -2061,6 +2104,11 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     const now = deps.now ? deps.now() : Date.now();
     if (!definitionId) {
       return { status: "skipped", label, reason: "no-id" };
+    }
+
+    const cap = resolveConceptBuyCap(conceptPlayerRating(item), deps.maxPrice);
+    if (cap.max == null) {
+      return { status: "skipped", label, reason: "no-rating" };
     }
 
     const loaded = await loadConceptBuyPage(item, deps);
@@ -2077,6 +2125,19 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     }
 
     const observedAnchor = anchorListing.buyNowPrice;
+    if (observedAnchor > cap.max) {
+      return {
+        status: "skipped",
+        label,
+        reason: "max-price",
+        capSource: cap.source,
+        max: cap.max,
+        anchor: observedAnchor,
+        price: observedAnchor,
+        nextPrice: observedAnchor,
+      };
+    }
+
     const memory = rememberedConceptRush(definitionId, deps, now);
     if (memory && observedAnchor > memory.ceiling) {
       return {
@@ -2096,7 +2157,16 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
       anchor = memory.anchor;
       ceiling = memory.ceiling;
     }
-    deps.onUpdate?.({ phase: "checking", label, anchor, ceiling, price: observedAnchor });
+    const payUpTo = Math.min(ceiling, cap.max);
+    deps.onUpdate?.({
+      phase: "checking",
+      label,
+      anchor,
+      ceiling: payUpTo,
+      price: observedAnchor,
+      max: cap.max,
+      capSource: cap.source,
+    });
 
     let page = loaded.page;
     const tried = new Set();
@@ -2135,6 +2205,20 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
           reason: "price-jump",
           anchor,
           ceiling,
+          nextPrice: listing.buyNowPrice,
+        };
+      }
+
+      if (listing.buyNowPrice > cap.max) {
+        return {
+          status: "skipped",
+          label,
+          reason: "max-price",
+          capSource: cap.source,
+          max: cap.max,
+          anchor,
+          ceiling,
+          price: listing.buyNowPrice,
           nextPrice: listing.buyNowPrice,
         };
       }
@@ -2446,6 +2530,8 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
   }
 
   const conceptBuyMemory = new Map();
+  // Typed max for this page session. A fresh load starts empty, so rating caps apply.
+  let conceptBuyMaxPriceText = "";
 
   function writeConceptBuyLine(statusEl, line, kind) {
     console.log("[R4F] Buy Concepts", line);
@@ -2463,7 +2549,19 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     btn.setAttribute("data-r4f-buy-concepts", "1");
     btn.className = "r4f-sbc-buy-concepts-btn";
     btn.textContent = "Buy Concepts";
-    btn.title = "Buy each concept, send it to the club, and put it back in this squad. A few price steps up is ok. A big jump is skipped.";
+    btn.title = "Buy each concept, send it to the club, and put it back in this squad. A few price steps up is ok. Cards above the rating cap, or above the max price if you set one, are skipped.";
+
+    const maxPrice = document.createElement("input");
+    maxPrice.type = "text";
+    maxPrice.inputMode = "numeric";
+    maxPrice.placeholder = "Max price";
+    maxPrice.setAttribute("data-r4f-buy-concepts-max", "1");
+    maxPrice.className = "r4f-sbc-buy-concepts-max";
+    maxPrice.title = "Leave empty to use the rating caps: 800 up to 64, 1,200 for 65–74, 1,400 from 75. A number here is the max for every card.";
+    maxPrice.value = conceptBuyMaxPriceText;
+    maxPrice.addEventListener("input", function () {
+      conceptBuyMaxPriceText = maxPrice.value;
+    });
 
     const status = document.createElement("div");
     status.setAttribute("data-r4f-buy-concepts-status", "1");
@@ -2481,10 +2579,17 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
       run = { stopped: false };
       btn.textContent = "Stop Buy";
       status.replaceChildren();
+      const typedMax = parseConceptBuyMaxPrice(conceptBuyMaxPriceText);
+      const capNote = typedMax
+        ? `Max price ${formatConceptCoins(typedMax)} on every card.`
+        : "Rating caps: 800 up to 64, 1,200 for 65–74, 1,400 from 75.";
       writeConceptBuyLine(
         status,
-        "Buying at the price we see. A few steps up is ok. A big jump is skipped."
+        `Buying at the price we see. A few steps up is ok. ${capNote}`
       );
+      if (conceptBuyMaxPriceText.trim() && typedMax == null) {
+        writeConceptBuyLine(status, "Max price is not a number, so rating caps are in use.", "skip");
+      }
 
       const counts = { bought: 0, placed: 0, skipped: 0, missed: 0 };
       let stopLine = "";
@@ -2529,6 +2634,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
             pause: () => sleep(450),
             shouldStop: () => run.stopped,
             memory: conceptBuyMemory,
+            maxPrice: parseConceptBuyMaxPrice(conceptBuyMaxPriceText),
             onUpdate: (event) => {
               if (event.phase === "checking") {
                 btn.textContent = `Stop ${position}`;
@@ -2631,6 +2737,19 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
               ? `${result.label} — still ${formatConceptCoins(result.nextPrice)}, above ${formatConceptCoins(result.ceiling)} from the ${formatConceptCoins(result.anchor)} we saw. Waiting out the rush.`
               : `${result.label} — skipped, next card is ${formatConceptCoins(result.nextPrice)} after ${formatConceptCoins(result.anchor)}. Waiting out the rush.`;
             writeConceptBuyLine(status, waiting, "skip");
+          } else if (result.status === "skipped" && result.reason === "max-price") {
+            counts.skipped += 1;
+            const limitLine = result.capSource === "override"
+              ? `above your ${formatConceptCoins(result.max)} max`
+              : `above the ${formatConceptCoins(result.max)} rating cap`;
+            writeConceptBuyLine(
+              status,
+              `${result.label} — market ${formatConceptCoins(result.price)} is ${limitLine}. Skipped.`,
+              "skip"
+            );
+          } else if (result.status === "skipped" && result.reason === "no-rating") {
+            counts.skipped += 1;
+            writeConceptBuyLine(status, `${result.label} — skipped, no rating and no max price`, "skip");
           } else if (result.status === "skipped") {
             counts.skipped += 1;
             const reason = result.reason === "no-listing" ? "no listing" : "could not identify the card";
@@ -2677,7 +2796,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
       }
     });
 
-    return { btn, status };
+    return { btn, status, maxPrice };
   }
 
   function appendConceptSquadActions(container, panelView) {
@@ -2686,6 +2805,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     }
     if (!container.querySelector("[data-r4f-buy-concepts]")) {
       const controls = createBuyConceptsControls(panelView);
+      container.appendChild(controls.maxPrice);
       container.appendChild(controls.btn);
       container.appendChild(controls.status);
     }
@@ -2695,7 +2815,8 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
    * Quick Builder button: inject into the SBC squad side panel and wire click to
    * window.React4Football.runQuickSolve with the current challenge/set IDs.
    * Add Concepts to Queue still enqueues every concept player.
-   * Buy Concepts purchases those players at the current market price.
+   * Buy Concepts purchases those players at the current market price,
+   * up to the rating cap or the typed max price.
    */
   function initSbcQuickBuilderButton() {
     const PanelView = getUTSBCSquadDetailPanelViewCtor();
@@ -3329,6 +3450,22 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
 .SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-btn {
   background-color: #1f6b45;
   cursor: pointer;
+}
+.SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-max {
+  display: block;
+  margin: 8px auto 0;
+  width: calc(100% - 16px);
+  min-height: 36px;
+  padding: 0 12px;
+  box-sizing: border-box;
+  border: 1px solid #3d4f73;
+  background-color: #12141c;
+  color: #fcfcfc;
+  font-family: UltimateTeam, sans-serif;
+  font-size: 0.95em;
+}
+.SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-max::placeholder {
+  color: #9aa0ad;
 }
 .SBCSquadPanel .sbc-button-container .r4f-sbc-buy-concepts-status {
   box-sizing: border-box;
