@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         React 4 Football
 // @namespace    http://tampermonkey.net/
-// @version      12.5.69
+// @version      12.5.70
 // @description  React UI for EA WebApp
 // @author       Fernando
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app/*
@@ -14,7 +14,7 @@
 // @updateURL    https://raw.githubusercontent.com/fernborba/react-4-football/main/dist/react4football.meta.js
 // @require      https://unpkg.com/react@18/umd/react.production.min.js
 // @require      https://unpkg.com/react-dom@18/umd/react-dom.production.min.js
-// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.69
+// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.70
 // ==/UserScript==
 
 (function () {
@@ -54,7 +54,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  const EXPECTED_BUNDLE_VERSION = "v12.5.69";
+  const EXPECTED_BUNDLE_VERSION = "v12.5.70";
   const startupState = {
     failed: false,
     reason: null,
@@ -2408,27 +2408,24 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     if (Number.isFinite(nation) && nation > 0) params.set("nat", String(nation));
     if (Number.isFinite(leagueId) && leagueId > 0) params.set("leag", String(leagueId));
     if (Number.isFinite(teamId) && teamId > 0) params.set("team", String(teamId));
-    // macr stays one step above maxb so EA treats the search as new.
-    if (price && Number(price.maxb) > 0) {
-      params.set("maxb", String(price.maxb));
-      params.set("macr", String(price.macr));
-    }
+    // maxb alone is the cap. A macr one step above puts that price back into
+    // the search, and a full page of those cards hides the cheaper BINs.
+    if (price && Number(price.maxb) > 0) params.set("maxb", String(price.maxb));
     return `/transfermarket?${params.toString()}`;
   }
 
   // The first transfer-market page is not the cheapest BIN. A page whose lowest
-  // card is 500 can hide 300s until maxb is one step below that price.
+  // card is 400 can hide 300s until maxb is one step below that price.
   async function refineConceptListings(withBin, deps) {
     let listings = sortedConceptBins(withBin);
     let floor = listings[0]?.buyNowPrice;
     for (let attempt = 0; attempt < 5 && floor; attempt += 1) {
       const maxb = previousListablePriceStep(floor);
       if (!Number.isFinite(maxb) || maxb <= 0 || maxb >= floor) break;
-      const macr = nextListablePriceStep(maxb);
       if (deps.pause) await deps.pause();
       let page;
       try {
-        page = await deps.search({ maxb, macr });
+        page = await deps.search({ maxb });
       } catch (_) {
         break;
       }
@@ -3932,7 +3929,6 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
         marketType: "player",
         definitionId,
         maxb: nextCeiling,
-        macr: nextListablePriceStep(nextCeiling),
       });
       const nextMin = refined.withBin.find((auction) => auction.buyNowPrice <= nextCeiling)?.buyNowPrice;
       if (!nextMin || nextMin >= currentMinBin) break;
