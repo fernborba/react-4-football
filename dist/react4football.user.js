@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         React 4 Football
 // @namespace    http://tampermonkey.net/
-// @version      12.5.72
+// @version      12.5.73
 // @description  React UI for EA WebApp
 // @author       Fernando
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app/*
@@ -14,7 +14,7 @@
 // @updateURL    https://raw.githubusercontent.com/fernborba/react-4-football/main/dist/react4football.meta.js
 // @require      https://unpkg.com/react@18/umd/react.production.min.js
 // @require      https://unpkg.com/react-dom@18/umd/react-dom.production.min.js
-// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.72
+// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.73
 // ==/UserScript==
 
 (function () {
@@ -54,7 +54,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  const EXPECTED_BUNDLE_VERSION = "v12.5.72";
+  const EXPECTED_BUNDLE_VERSION = "v12.5.73";
   const startupState = {
     failed: false,
     reason: null,
@@ -3336,6 +3336,18 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     console.log("[R4F] Preview pack valuation observer installed");
   }
 
+  function initTransferTargetsBuyNow() {
+    function attach() {
+      if (typeof window.R4F?.transferTargetsBuyNow?.attach !== "function") return;
+      window.R4F.transferTargetsBuyNow.attach(document);
+    }
+
+    const observer = new MutationObserver(attach);
+    observer.observe(document.body, { childList: true, subtree: true });
+    attach();
+    console.log("[R4F] Transfer targets buy-now observer installed");
+  }
+
   // Wait for EA's app to be fully loaded before applying overrides
   /**
    * Attach window.React4Football.getEaMetadata() once EA components are ready.
@@ -3540,12 +3552,15 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
 .r4f-preview-pack-summary.is-positive{color:#65d889}
 .r4f-preview-pack-summary.is-negative,.r4f-preview-pack-summary-error{color:#ff7f88}
 .r4f-value-pack-btn:disabled{cursor:wait;opacity:.65}
+.r4f-buy-now-below-250{margin-left:8px}
+.r4f-buy-now-below-250:disabled{cursor:wait;opacity:.65}
 `;
   document.head.appendChild(previewPackStyleSheet);
 
   // Intercept EA's fetch/XHR calls to track active SBC challenge + set IDs
   initSbcRequestInterceptor();
   initPreviewPackValuation();
+  initTransferTargetsBuyNow();
 
   // Install Quick Builder notification bridge immediately (no EA components needed)
   initQuickSolveNotificationListener();
