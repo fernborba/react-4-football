@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         React 4 Football
 // @namespace    http://tampermonkey.net/
-// @version      12.5.105
+// @version      12.5.106
 // @description  React UI for EA WebApp
 // @author       Fernando
 // @match        https://www.ea.com/ea-sports-fc/ultimate-team/web-app/*
@@ -14,7 +14,7 @@
 // @updateURL    https://raw.githubusercontent.com/fernborba/react-4-football/main/dist/react4football.meta.js
 // @require      https://unpkg.com/react@18/umd/react.production.min.js
 // @require      https://unpkg.com/react-dom@18/umd/react-dom.production.min.js
-// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.105
+// @require      https://raw.githubusercontent.com/fernborba/react-4-football/refs/heads/main/dist/index4.js?v=v12.5.106
 // ==/UserScript==
 
 (function () {
@@ -54,7 +54,7 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
     obs.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  const EXPECTED_BUNDLE_VERSION = "v12.5.105";
+  const EXPECTED_BUNDLE_VERSION = "v12.5.106";
   const startupState = {
     failed: false,
     reason: null,
@@ -3557,6 +3557,9 @@ body{background-position:center;background-color:#191820;background-repeat:no-re
 .btn-standard.r4f-quick-sell-won{margin-left:8px;background:#c62828!important;color:#fff!important}
 .btn-standard.r4f-quick-sell-won:hover{background:#a81f1f!important}
 .r4f-quick-sell-won:disabled{cursor:wait;opacity:.65}
+.btn-standard.r4f-sell-market-won{margin-left:8px;background:#2e7d32!important;color:#fff!important}
+.btn-standard.r4f-sell-market-won:hover{background:#1b5e20!important}
+.r4f-sell-market-won:disabled{cursor:wait;opacity:.65}
 `;
   document.head.appendChild(previewPackStyleSheet);
 
